@@ -16,16 +16,22 @@ import sqlite3
 import time
 from datetime import date, datetime, timedelta, timezone
 
+import aiohttp
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.types import Message, MessageReactionUpdated, PollAnswer
 
 # ================= НАСТРОЙКИ =================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "5802071788:AAGJrUrwectoROZiiv4zkvZZ5vCGWvGkwxk")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+if not BOT_TOKEN and os.path.exists("token.txt"):   # или положи токен в файл token.txt
+    with open("token.txt", encoding="utf-8") as f:
+        BOT_TOKEN = f.read().strip()
 LIKE_REP = 1            # реп за реакцию
 PLUS_REP = 1            # реп за "+"
 SWEAR_REP = -1          # реп за мат
 SWEAR_AURA = -999       # аура за мат
 ANNOUNCE_REACTIONS = True   # писать в чат, когда дали реакцию
+GOOD_AURA = 50          # аура за добрые слова
+GOOD_COOLDOWN = 60      # не чаще раза в минуту, чтобы не фармили
 PLUS_COOLDOWN = 60      # секунд между "+" одному и тому же человеку
 BAD_REACTIONS = {"👎", "💩", "🤮"}
 
@@ -44,6 +50,20 @@ SWEAR_RE = re.compile(
     r")"
 )
 
+GOOD_RE = re.compile(
+    r"\b(?:спасибо|спс|пасиб\w*|благодар\w+|пожалуйста|пж|молодец|молодцы|красав\w+|умниц\w+"
+    r"|круто|отлично|здорово|супер|извини\w*|прости|поздравляю|удачи|добр(?:ое|ый) (?:утро|день|вечер))\b"
+)
+good_last: dict[tuple, float] = {}
+
+
+def is_kind(text: str) -> bool:
+    text = text.lower().replace("ё", "е")
+    # "не круто", "не молодец" не считаются
+    text = re.sub(r"\bне\s+\w+", "", text)
+    return bool(GOOD_RE.search(text))
+
+
 # ================= БАЗА =================
 db = sqlite3.connect("bot.db")
 db.executescript("""
@@ -55,6 +75,7 @@ CREATE TABLE IF NOT EXISTS messages(chat INT, msg INT, author INT, PRIMARY KEY(c
 CREATE TABLE IF NOT EXISTS reminders(id INTEGER PRIMARY KEY, chat INT, msg INT, at REAL, text TEXT);
 CREATE TABLE IF NOT EXISTS birthdays(chat INT, id INT, day INT, month INT, PRIMARY KEY(chat, id));
 CREATE TABLE IF NOT EXISTS quizzes(poll TEXT PRIMARY KEY, chat INT, correct INT);
+CREATE TABLE IF NOT EXISTS web_questions(q TEXT PRIMARY KEY, a TEXT, w1 TEXT, w2 TEXT);
 CREATE TABLE IF NOT EXISTS asked(chat INT, q TEXT, PRIMARY KEY(chat, q));
 CREATE TABLE IF NOT EXISTS likes(chat INT, msg INT, voter INT, value INT, PRIMARY KEY(chat, msg, voter));
 """)
@@ -117,16 +138,21 @@ async def track(handler, m: Message, data):
             ])
             await m.reply(f"{phrase}\n<b>{SWEAR_REP} реп, {SWEAR_AURA} ауры</b>\nИтого: {rep} реп, {aura} ауры")
             return
+        if is_kind(text) and time.time() - good_last.get((chat, uid), 0) >= GOOD_COOLDOWN:
+            good_last[(chat, uid)] = time.time()
+            change(chat, uid, aura=GOOD_AURA)
+            await m.reply(f"✨ <b>+{GOOD_AURA} ауры</b> за доброе слово")
     return await handler(m, data)
 
 
 async def cmd_help(m: Message):
     await m.reply(
         "<b>Пиши мне со слова «бот»</b>\n\n"
-        "<b>Уроки</b>\nбот какой урок\nбот уроки / бот что завтра\nбот расписание на неделю\n\n"
+        "<b>Уроки</b>\nбот какой урок\nбот уроки / бот что завтра / послезавтра / послепослезавтра\nбот расписание на неделю\n\n"
         "<b>Игры</b>\nбот дай викторину\nбот дуэль (ответом)\nбот аура дня\nбот монетка / бот кубик\n\n"
         "<b>Очки</b>\nбот мой профиль / бот топ\nреакция на сообщение или + / - ответом\n\n"
-        "<b>Ещё</b>\nбот посчитай 15*7\nбот напомни через 10 мин про сменку\n"
+        "<b>Ещё</b>\nбот посчитай 15*7\nбот напомни через 10 сек (мин, час, дней) про сменку\n"
+        "бот мои напоминания / бот отмени напоминания\n"
         "бот выбери пицца или суши\nбот выбери человека\nбот опрос Вопрос | да | нет\n"
         "бот мой др 15.03 / бот дни рождения\nбот до каникул"
     )
@@ -150,7 +176,7 @@ async def cmd_top(m: Message):
 
 async def cmd_daily(m: Message):
     chat, uid = m.chat.id, m.from_user.id
-    today = date.today().isoformat()
+    today = now().date().isoformat()
     if db.execute("SELECT daily FROM users WHERE chat=? AND id=?", (chat, uid)).fetchone()[0] == today:
         await m.reply("Сегодня уже получал, приходи завтра 😉")
         return
@@ -166,7 +192,8 @@ async def cmd_duel(m: Message):
         await m.reply("Ответь на сообщение соперника словами: бот дуэль")
         return
     touch(m.chat.id, other)
-    winner, loser = random.sample([m.from_user, other], 2)
+    # честные 50 на 50
+    winner, loser = (m.from_user, other) if random.random() < 0.5 else (other, m.from_user)
     stake = random.randint(50, 300)
     change(m.chat.id, winner.id, aura=stake)
     change(m.chat.id, loser.id, aura=-stake)
@@ -213,7 +240,7 @@ def calc(expr: str) -> str:
     except ZeroDivisionError:
         return "На ноль делить нельзя 🙃"
     except Exception:
-        return "Не понял пример. Напиши так: /calc (12+8)*3"
+        return "Не понял пример. Напиши так: бот посчитай (12+8)*3"
 
 
 async def cmd_calc(m: Message, arg: str):
@@ -253,14 +280,6 @@ def current_lesson() -> str:
     return "🎉 Уроков сегодня больше нет"
 
 
-async def cmd_today(m: Message):
-    await m.reply(lessons(0))
-
-
-async def cmd_tomorrow(m: Message):
-    await m.reply(lessons(1))
-
-
 async def cmd_week(m: Message):
     today = now().weekday()
     await m.reply("\n\n".join(lessons(day - today) for day in SCHEDULE))
@@ -270,17 +289,45 @@ async def cmd_now(m: Message):
     await m.reply(current_lesson())
 
 
-def add_reminder(m: Message, amount: int, unit: str, text: str) -> str:
-    seconds = amount * {"м": 60, "ч": 3600, "д": 86400}[unit[0]]
-    if not 0 < seconds <= 30 * 86400:
+UNITS = {"с": 1, "м": 60, "ч": 3600, "д": 86400, "н": 7 * 86400}
+TIME_RE = re.compile(r"(\d{1,5})\s*(секунд\w*|сек|с|минут\w*|мин|м|часов|часа|час|ч|дней|дня|день|дн|д|недел\w*|нед)"
+                     r"(?![а-яё])[\s,.]*(?:и\s+)?", re.I)
+
+
+def parse_reminder(raw: str) -> tuple:
+    """'через 1 час 30 мин про сменку' -> (5400, 'про сменку')."""
+    rest = re.sub(r"(?i)^через\s+", "", raw.strip())
+    seconds = 0
+    while found := TIME_RE.match(rest):
+        seconds += int(found[1]) * UNITS[found[2][0].lower()]
+        rest = rest[found.end():]
+    return seconds, rest.strip()
+
+
+def add_reminder(m: Message, raw: str) -> str:
+    seconds, text = parse_reminder(raw)
+    if not seconds:
+        return "Так: бот напомни через 10 сек / 5 мин / 1 час 30 мин про сменку"
+    if seconds > 30 * 86400:
         return "Напоминаю на срок до 30 дней"
     db.execute("INSERT INTO reminders(chat,msg,at,text) VALUES(?,?,?,?)",
-               (m.chat.id, m.message_id, time.time() + seconds, text[:300]))
+               (m.chat.id, m.message_id, time.time() + seconds, text[:300] or "время вышло!"))
     db.commit()
-    return f"⏰ Напомню {now() + timedelta(seconds=seconds):%d.%m в %H:%M}"
+    return f"⏰ Напомню {now() + timedelta(seconds=seconds):%d.%m в %H:%M:%S}"
 
 
-REMIND_RE = re.compile(r"(?:через\s+)?(\d{1,4})\s*(мин\w*|м|час\w*|ч|дн\w*|день|д)\s+(.+)", re.I | re.S)
+async def cmd_reminders(m: Message):
+    rows = db.execute("SELECT r.at,r.text FROM reminders r JOIN messages x ON x.chat=r.chat AND x.msg=r.msg "
+                      "WHERE r.chat=? AND x.author=? ORDER BY r.at LIMIT 10", (m.chat.id, m.from_user.id)).fetchall()
+    lines = [f"{datetime.fromtimestamp(at, TZ):%d.%m %H:%M:%S} — {html.escape(t)}" for at, t in rows]
+    await m.reply("⏰ <b>Твои напоминания</b>\n" + "\n".join(lines) if rows else "Напоминаний нет")
+
+
+async def cmd_cancel_reminders(m: Message):
+    n = db.execute("DELETE FROM reminders WHERE chat=? AND msg IN (SELECT msg FROM messages WHERE chat=? AND author=?)",
+                   (m.chat.id, m.chat.id, m.from_user.id)).rowcount
+    db.commit()
+    await m.reply(f"🗑 Отменил напоминаний: {n}")
 
 
 async def reminder_loop(bot: Bot):
@@ -294,7 +341,7 @@ async def reminder_loop(bot: Bot):
                 logging.exception("Не отправил напоминание")
             db.execute("DELETE FROM reminders WHERE id=?", (rid,))
             db.commit()
-        await asyncio.sleep(10)
+        await asyncio.sleep(1)
 
 
 async def cmd_dr(m: Message, arg: str):
@@ -383,10 +430,10 @@ QUESTIONS = [
     ("Сколько букв в русском алфавите?", "33", "32", "31"),
     ("Сколько падежей в русском языке по школьной программе?", "6", "5", "8"),
 ]
-def math_question() -> tuple:
+def math_question(scale: int = 1) -> tuple:
     """Случайный пример: вариантов тысячи, поэтому вопросы не кончаются."""
     kind = random.randrange(5)
-    a, b = random.randint(11, 99), random.randint(3, 19)
+    a, b = random.randint(11, 99 * scale), random.randint(3, 19 * scale)
     if kind == 0:
         q, right = f"Сколько будет {a} × {b}?", a * b
     elif kind == 1:
@@ -401,20 +448,80 @@ def math_question() -> tuple:
     else:
         row = ", ".join(str(a + b * i) for i in range(4))
         q, right = f"Продолжи ряд: {row}, ...", a + b * 4
-    wrong = random.sample([right + d for d in (-10, -3, -2, -1, 1, 2, 3, 10)], 2)
+wrong = random.sample([right + d for d in (-10, -3, -2, -1, 1, 2, 3, 10)], 2)
     return q, str(right), str(wrong[0]), str(wrong[1])
+
+
+# ---------- вопросы из интернета (Викиданные, бесплатно и без ключа) ----------
+# (запрос, шаблон вопроса)
+WEB_SOURCES = [
+    ("?x wdt:P31 wd:Q3624078; wdt:P36 ?y.", "Столица государства {}?"),
+    ("?x wdt:P31 wd:Q11344; wdt:P246 ?y.", "Химический символ элемента «{}»?"),
+    ("?x wdt:P31 wd:Q7725634; wdt:P50 ?y; wikibase:sitelinks ?n. FILTER(?n > 40)", "Кто автор произведения «{}»?"),
+    ("?x wdt:P31 wd:Q11424; wdt:P57 ?y; wikibase:sitelinks ?n. FILTER(?n > 80)", "Кто режиссёр фильма «{}»?"),
+]
+
+
+def build_questions(pairs: list, template: str) -> list:
+    """Из пар (предмет, ответ) делает вопросы с двумя неверными вариантами."""
+    answers: dict = {}
+    for x, y in pairs:
+        # без перевода Викиданные отдают код вида Q123, такое пропускаем
+        if not re.fullmatch(r"Q\d+", x) and not re.fullmatch(r"Q\d+", y):
+            answers.setdefault(x, set()).add(y)
+    pool = sorted({y for ys in answers.values() for y in ys})
+    result = []
+    for x, ys in answers.items():
+        q = template.format(x)
+        if len(ys) != 1 or len(pool) < 3 or len(q) > 300:   # несколько ответов: вопрос спорный
+            continue
+        right = next(iter(ys))
+        wrong = random.sample([p for p in pool if p != right], 2)
+        if all(len(o) <= 100 for o in [right, *wrong]):
+            result.append((q, right, *wrong))
+    return result
+
+
+async def load_web_questions():
+    headers = {"User-Agent": "SchoolQuizBot/1.0", "Accept": "application/sparql-results+json"}
+    async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=70)) as session:
+        for where, template in WEB_SOURCES:
+            query = ("SELECT ?xLabel ?yLabel WHERE { " + where +
+                     ' SERVICE wikibase:label { bd:serviceParam wikibase:language "ru". } } LIMIT 2000')
+            try:
+                async with session.get("https://query.wikidata.org/sparql",
+                                       params={"query": query, "format": "json"}) as r:
+                    r.raise_for_status()
+                    rows = (await r.json(content_type=None))["results"]["bindings"]
+                items = build_questions([(i["xLabel"]["value"], i["yLabel"]["value"]) for i in rows], template)
+                db.executemany("INSERT OR IGNORE INTO web_questions VALUES(?,?,?,?)", items)
+                db.commit()
+                logging.info("Из интернета загружено: %s (%s)", len(items), template)
+            except Exception:
+                logging.exception("Не смог загрузить вопросы: %s", template)
+
+
+async def quiz_update_loop():
+    while True:
+        await load_web_questions()
+        await asyncio.sleep(86400)   # раз в сутки проверяем новые
 
 
 def new_question(chat: int) -> tuple:
     """Вопрос, которого в этом чате ещё не было (запоминается в базе)."""
     asked = {r[0] for r in db.execute("SELECT q FROM asked WHERE chat=?", (chat,))}
-    fresh = [item for item in QUESTIONS if item[0] not in asked]
-    if fresh and random.random() < 0.7:
+    web = db.execute("SELECT q,a,w1,w2 FROM web_questions").fetchall()
+    fresh = [item for item in QUESTIONS + web if item[0] not in asked]
+    if fresh and random.random() < 0.85:
         item = random.choice(fresh)
     else:
+        scale, tries = 1, 0
         item = math_question()
         while item[0] in asked:
-            item = math_question()
+            tries += 1
+            if tries % 20 == 0:   # свободные примеры кончаются: берём числа побольше
+                scale *= 2
+            item = math_question(scale)
     db.execute("INSERT INTO asked VALUES(?,?)", (chat, item[0]))
     db.commit()
     return item
@@ -469,7 +576,7 @@ async def cmd_holidays(m: Message):
         return
     new_year = date(today.year, 12, 29)
     await m.reply(f"⏳ До зимних каникул (примерно): {(new_year - today).days} дн.\n"
-                  "☀️ До лета: {(summer - today).days} дн.")
+                  f"☀️ До лета: {(summer - today).days} дн.")
 
 
 @router.message(F.new_chat_members)
@@ -514,8 +621,11 @@ async def talk(m: Message):
 
     # фразы с текстом после ключевого слова
     if found := re.match(r"напомни\s+(.+)", q, re.I | re.S):
-        r = REMIND_RE.fullmatch(found[1].strip())
-        await m.reply(add_reminder(m, int(r[1]), r[2].lower(), r[3]) if r else "Так: бот напомни через 10 мин про сменку")
+        await m.reply(add_reminder(m, found[1]))
+    elif has(r"отмени.*напомин"):
+        await cmd_cancel_reminders(m)
+    elif has(r"напоминани"):
+        await cmd_reminders(m)
     elif found := re.match(r"(?:сделай\s+)?опрос\s*(.*)", q, re.I | re.S):
         await cmd_poll(m, found[1])
     elif found := re.match(r"(?:посчитай|реши|сколько будет)\s+(.+)", low):
@@ -547,12 +657,13 @@ async def talk(m: Message):
     # уроки
     elif has(r"недел"):
         await cmd_week(m)
-    elif has(r"завтра"):
-        await cmd_tomorrow(m)
+    elif found := re.search(r"((?:после[\s-]*)*)завтра", low):
+        # завтра = 1, каждое "после" добавляет ещё день
+        await m.reply(lessons(1 + min(found[1].count("после"), 5)))
     elif has(r"какой (сейчас |щас )?урок|сейчас урок|щас урок|следующий урок"):
         await cmd_now(m)
     elif has(r"урок|расписани"):
-        await cmd_today(m)
+        await m.reply(lessons(0))
     # прочее
     elif has(r"каникул"):
         await cmd_holidays(m)
@@ -601,6 +712,7 @@ async def main():
     dp = Dispatcher()
     dp.include_router(router)
     reminders = asyncio.create_task(reminder_loop(bot))
+    updater = asyncio.create_task(quiz_update_loop())
     # без allowed_updates Telegram не присылает реакции
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
