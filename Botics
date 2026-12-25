@@ -448,7 +448,7 @@ def math_question(scale: int = 1) -> tuple:
     else:
         row = ", ".join(str(a + b * i) for i in range(4))
         q, right = f"Продолжи ряд: {row}, ...", a + b * 4
-wrong = random.sample([right + d for d in (-10, -3, -2, -1, 1, 2, 3, 10)], 2)
+    wrong = random.sample([right + d for d in (-10, -3, -2, -1, 1, 2, 3, 10)], 2)
     return q, str(right), str(wrong[0]), str(wrong[1])
 
 
