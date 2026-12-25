@@ -1,0 +1,517 @@
+"""
+Классный бот-помощник: репутация, аура, расписание, напоминания, викторина. Без ИИ.
+
+Установка:  pip install aiogram
+Запуск:     python bot.py
+"""
+import ast
+import asyncio
+import html
+import logging
+import operator
+import os
+import random
+import re
+import sqlite3
+import time
+from datetime import date, datetime, timedelta, timezone
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandObject
+from aiogram.types import Message, MessageReactionUpdated, PollAnswer
+
+# ================= НАСТРОЙКИ =================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "5802071788:AAGJrUrwectoROZiiv4zkvZZ5vCGWvGkwxk")
+LIKE_REP = 1            # реп за реакцию
+PLUS_REP = 1            # реп за "+"
+SWEAR_REP = -1          # реп за мат
+SWEAR_AURA = -999       # аура за мат
+PLUS_COOLDOWN = 60      # секунд между "+" одному и тому же человеку
+GOOD_REACTIONS = {"👍", "❤", "🔥", "🥰", "👏", "😁", "🎉", "💯", "🤣", "🏆"}
+BAD_REACTIONS = {"👎", "💩", "🤮"}
+
+TZ = timezone(timedelta(hours=3))   # поменяй, если город не по Москве
+
+# Корни мата. Привязаны к началу слова, чтобы не ловить "хлеб", "рубля", "употреблять".
+SWEAR_RE = re.compile(
+    r"\b(?:"
+    r"(?:на|по|ни|о|а)?ху(?:й|е|я|и|ю)\w*"
+    r"|(?:за|на|по|от|вы|рас|раз|с|о|у|при|пере|до)?пизд\w*"
+    r"|(?:за|на|по|от|вы|разъ|съ|у|при|пере|до|долбо)?(?:еб(?:а|у|и|ы|н|л|ок)\w*|ебе?т\b)"
+    r"|бля(?:дь|ди|дск\w*|ть)?\b"
+    r"|муд(?:ак|ач|ил)\w*"
+    r"|(?:пид[оа]р|пидрил|гандон|залуп|шлюх|сучар|долбоеб)\w*"
+    r"|сук[аи]\b"
+    r")"
+)
+
+# ================= БАЗА =================
+db = sqlite3.connect("bot.db")
+db.executescript("""
+CREATE TABLE IF NOT EXISTS users(
+    chat INT, id INT, name TEXT, username TEXT,
+    rep INT DEFAULT 0, aura INT DEFAULT 0, daily TEXT DEFAULT '',
+    PRIMARY KEY(chat, id));
+CREATE TABLE IF NOT EXISTS messages(chat INT, msg INT, author INT, PRIMARY KEY(chat, msg));
+CREATE TABLE IF NOT EXISTS reminders(id INTEGER PRIMARY KEY, chat INT, msg INT, at REAL, text TEXT);
+CREATE TABLE IF NOT EXISTS birthdays(chat INT, id INT, day INT, month INT, PRIMARY KEY(chat, id));
+CREATE TABLE IF NOT EXISTS quizzes(poll TEXT PRIMARY KEY, chat INT, correct INT);
+CREATE TABLE IF NOT EXISTS likes(chat INT, msg INT, voter INT, value INT, PRIMARY KEY(chat, msg, voter));
+""")
+
+
+def touch(chat: int, user) -> None:
+    db.execute(
+        "INSERT INTO users(chat,id,name,username) VALUES(?,?,?,?) "
+        "ON CONFLICT(chat,id) DO UPDATE SET name=excluded.name, username=excluded.username",
+        (chat, user.id, user.full_name, (user.username or "").lower()),
+    )
+    db.commit()
+
+
+def change(chat: int, uid: int, rep: int = 0, aura: int = 0) -> None:
+    db.execute("UPDATE users SET rep=rep+?, aura=aura+? WHERE chat=? AND id=?", (rep, aura, chat, uid))
+    db.commit()
+
+
+def get(chat: int, uid: int):
+    return db.execute("SELECT name,rep,aura FROM users WHERE chat=? AND id=?", (chat, uid)).fetchone()
+
+
+def rank(aura: int) -> str:
+    for limit, title in [
+        (5000, "👑 Сигма школы"), (2000, "😎 Альфа"), (500, "✨ Харизматик"),
+        (0, "🙂 Нормис"), (-2000, "🥲 Скуф на испытательном"),
+    ]:
+        if aura >= limit:
+            return title
+    return "💀 Чёрная дыра ауры"
+
+
+def has_swear(text: str) -> bool:
+    text = text.lower().replace("ё", "е")
+    text = text.translate(str.maketrans("aeopcxy", "аеорсху")) if re.search("[а-я]", text) else text
+    return bool(SWEAR_RE.search(text))
+
+
+# ================= КОМАНДЫ =================
+router = Router()
+router.message.filter(F.chat.type.in_({"group", "supergroup"}), F.from_user, ~F.from_user.is_bot)
+
+
+@router.message.outer_middleware()
+async def track(handler, m: Message, data):
+    """Запоминает авторов и наказывает за мат (в том числе внутри команд)."""
+    if m.chat.type in ("group", "supergroup") and m.from_user and not m.from_user.is_bot:
+        chat, uid = m.chat.id, m.from_user.id
+        touch(chat, m.from_user)
+        db.execute("INSERT OR IGNORE INTO messages VALUES(?,?,?)", (chat, m.message_id, uid))
+        db.commit()
+        text = m.text or m.caption or ""
+        if has_swear(text):
+            change(chat, uid, SWEAR_REP, SWEAR_AURA)
+            _, rep, aura = get(chat, uid)
+            phrase = random.choice([
+                "Фильтр культуры сработал 🚨", "Бабушка бы не одобрила 👵",
+                "Аура покинула чат 💨", "Русичка уже выехала 📚",
+            ])
+            await m.reply(f"{phrase}\n<b>{SWEAR_REP} реп, {SWEAR_AURA} ауры</b>\nИтого: {rep} реп, {aura} ауры")
+            return
+    return await handler(m, data)
+
+
+@router.message(Command("start", "help"))
+async def cmd_help(m: Message):
+    await m.reply(
+        "<b>Учёба</b>\n/today, /tomorrow, /week - уроки\n"
+        "/now - какой сейчас урок\n/calc 2+2*2\n/remind 20 мин текст\n\n"
+        "<b>Класс</b>\n/poll вопрос | вариант | вариант\n/dr 15.03 - дни рождения\n"
+        "/random - выбрать человека\n/holidays - до каникул\n\n"
+        "<b>Развлечения</b>\n/quiz /duel /daily /coin /dice\n/me /top - реп и аура\n"
+        "+ или - ответом на сообщение\n\n"
+        "<b>Просто напиши</b>\nбот посчитай 15*7\nбот напомни через 10 мин про сменку\n"
+        "бот выбери пицца или суши\nбот что завтра?"
+    )
+
+
+@router.message(Command("me"))
+async def cmd_me(m: Message):
+    target = m.reply_to_message.from_user if m.reply_to_message else m.from_user
+    touch(m.chat.id, target)
+    name, rep, aura = get(m.chat.id, target.id)
+    await m.reply(f"<b>{html.escape(name)}</b>\nРеп: {rep}\nАура: {aura}\nРанг: {rank(aura)}")
+
+
+@router.message(Command("top"))
+async def cmd_top(m: Message):
+    rows = db.execute(
+        "SELECT name,rep,aura FROM users WHERE chat=? ORDER BY aura DESC, rep DESC LIMIT 10",
+        (m.chat.id,),
+    ).fetchall()
+    lines = [f"{i}. {html.escape(n)}: {a} ауры, {r} реп" for i, (n, r, a) in enumerate(rows, 1)]
+    await m.reply("🏆 <b>Топ класса</b>\n" + "\n".join(lines))
+
+
+@router.message(Command("daily"))
+async def cmd_daily(m: Message):
+    chat, uid = m.chat.id, m.from_user.id
+    today = date.today().isoformat()
+    if db.execute("SELECT daily FROM users WHERE chat=? AND id=?", (chat, uid)).fetchone()[0] == today:
+        await m.reply("Сегодня уже получал, приходи завтра 😉")
+        return
+    bonus = random.choice([-200, 50, 100, 150, 250, 300, 500, 1000])
+    db.execute("UPDATE users SET daily=? WHERE chat=? AND id=?", (today, chat, uid))
+    change(chat, uid, aura=bonus)
+    await m.reply(f"🎰 Аура дня: <b>{bonus:+}</b>")
+
+
+@router.message(Command("duel"))
+async def cmd_duel(m: Message):
+    other = m.reply_to_message.from_user if m.reply_to_message else None
+    if not other or other.is_bot or other.id == m.from_user.id:
+        await m.reply("Ответь командой /duel на сообщение соперника")
+        return
+    touch(m.chat.id, other)
+    winner, loser = random.sample([m.from_user, other], 2)
+    stake = random.randint(50, 300)
+    change(m.chat.id, winner.id, aura=stake)
+    change(m.chat.id, loser.id, aura=-stake)
+    await m.reply(
+        f"⚔️ Победил <b>{html.escape(winner.full_name)}</b>!\n"
+        f"Забрал {stake} ауры у {html.escape(loser.full_name)}"
+    )
+
+
+# ================= ПОМОЩНИК =================
+DAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
+SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+       ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow}
+
+
+def now() -> datetime:
+    return datetime.now(TZ)
+
+
+def calc(expr: str) -> str:
+    """Безопасный калькулятор (без eval)."""
+    def walk(n):
+        if isinstance(n, ast.Constant) and type(n.value) in (int, float):
+            value = n.value
+        elif isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+            value = -walk(n.operand) if isinstance(n.op, ast.USub) else walk(n.operand)
+        elif isinstance(n, ast.BinOp) and type(n.op) in OPS:
+            a, b = walk(n.left), walk(n.right)
+            if isinstance(n.op, ast.Pow) and (abs(a) > 1000 or abs(b) > 100):
+                raise ValueError
+            value = OPS[type(n.op)](a, b)
+        else:
+            raise ValueError
+        if isinstance(value, complex) or abs(value) > 1e18:
+            raise ValueError
+        return value
+    try:
+        expr = expr.replace(",", ".").replace("^", "**").replace("×", "*").replace("÷", "/").replace(":", "/")
+        if len(expr) > 100:
+            raise ValueError
+        result = walk(ast.parse(expr.strip(), mode="eval").body)
+        return f"= <b>{round(result, 6):g}</b>" if isinstance(result, float) else f"= <b>{result}</b>"
+    except ZeroDivisionError:
+        return "На ноль делить нельзя 🙃"
+    except Exception:
+        return "Не понял пример. Напиши так: /calc (12+8)*3"
+
+
+@router.message(Command("calc"))
+async def cmd_calc(m: Message, command: CommandObject):
+    await m.reply(calc(command.args or ""))
+
+
+# ================= РАСПИСАНИЕ (можно править) =================
+BELLS = [("08:30", "09:10"), ("09:20", "10:00"), ("10:20", "11:00"), ("11:20", "12:00"),
+         ("12:10", "12:50"), ("13:00", "13:40"), ("13:50", "14:30")]
+ENG = "Ин. яз (англ)"
+SCHEDULE = {  # 0 = понедельник
+    0: ["Разговоры о важном", "Русский язык", "Химия", "ОБЗР", "История", "География", "Геометрия"],
+    1: ["Алгебра", "Биология", "Литература", "Вероятность и статистика", "Химия", "Русский язык", ENG],
+    2: ["Алгебра", "Обществознание", "Физика", "Труд (технология)", "Физкультура", "Литература", "Информатика"],
+    3: ["Физкультура", "Литература", "Геометрия", "Физика", "География", ENG],
+    4: ["Биология", "Информатика", "Физика", ENG, "Русский язык", "Алгебра", "История"],
+}
+
+
+def lessons(shift: int) -> str:
+    day = (now() + timedelta(days=shift)).weekday()
+    if day not in SCHEDULE:
+        return f"😴 <b>{DAYS[day]}</b>: выходной"
+    lines = [f"{i}. {BELLS[i - 1][0]}–{BELLS[i - 1][1]} {name}" for i, name in enumerate(SCHEDULE[day], 1)]
+    return f"🗓 <b>{DAYS[day]}</b>\n" + "\n".join(lines)
+
+
+def current_lesson() -> str:
+    t = now()
+    clock = f"{t:%H:%M}"
+    for i, name in enumerate(SCHEDULE.get(t.weekday(), [])):
+        start, end = BELLS[i]
+        if clock < start:
+            return f"⏳ Следующий урок: <b>{name}</b> в {start}"
+        if clock < end:
+            return f"📖 Сейчас <b>{name}</b>, до {end}"
+    return "🎉 Уроков сегодня больше нет"
+
+
+@router.message(Command("today"))
+async def cmd_today(m: Message):
+    await m.reply(lessons(0))
+
+
+@router.message(Command("tomorrow"))
+async def cmd_tomorrow(m: Message):
+    await m.reply(lessons(1))
+
+
+@router.message(Command("week"))
+async def cmd_week(m: Message):
+    today = now().weekday()
+    await m.reply("\n\n".join(lessons(day - today) for day in SCHEDULE))
+
+
+@router.message(Command("now"))
+async def cmd_now(m: Message):
+    await m.reply(current_lesson())
+
+
+def add_reminder(m: Message, amount: int, unit: str, text: str) -> str:
+    seconds = amount * {"м": 60, "ч": 3600, "д": 86400}[unit[0]]
+    if not 0 < seconds <= 30 * 86400:
+        return "Напоминаю на срок до 30 дней"
+    db.execute("INSERT INTO reminders(chat,msg,at,text) VALUES(?,?,?,?)",
+               (m.chat.id, m.message_id, time.time() + seconds, text[:300]))
+    db.commit()
+    return f"⏰ Напомню {now() + timedelta(seconds=seconds):%d.%m в %H:%M}"
+
+
+REMIND_RE = re.compile(r"(?:через\s+)?(\d{1,4})\s*(мин\w*|м|час\w*|ч|дн\w*|день|д)\s+(.+)", re.I | re.S)
+
+
+@router.message(Command("remind"))
+async def cmd_remind(m: Message, command: CommandObject):
+    found = REMIND_RE.fullmatch((command.args or "").strip())
+    if not found:
+        await m.reply("Так: /remind 20 мин сдать тетради (можно часы и дни)")
+        return
+    await m.reply(add_reminder(m, int(found[1]), found[2].lower(), found[3]))
+
+
+async def reminder_loop(bot: Bot):
+    while True:
+        rows = db.execute("SELECT id,chat,msg,text FROM reminders WHERE at<=?", (time.time(),)).fetchall()
+        for rid, chat, msg, text in rows:
+            try:
+                await bot.send_message(chat, f"⏰ Напоминаю: {html.escape(text)}",
+                                       reply_to_message_id=msg, allow_sending_without_reply=True)
+            except Exception:
+                logging.exception("Не отправил напоминание")
+            db.execute("DELETE FROM reminders WHERE id=?", (rid,))
+            db.commit()
+        await asyncio.sleep(10)
+
+
+@router.message(Command("dr"))
+async def cmd_dr(m: Message, command: CommandObject):
+    if command.args:
+        try:
+            d = datetime.strptime(command.args.strip() + ".2000", "%d.%m.%Y")
+        except ValueError:
+            await m.reply("Так: /dr 15.03")
+            return
+        db.execute("INSERT OR REPLACE INTO birthdays VALUES(?,?,?,?)", (m.chat.id, m.from_user.id, d.day, d.month))
+        db.commit()
+        await m.reply("🎂 Запомнил")
+        return
+    rows = db.execute("SELECT u.name,b.day,b.month FROM birthdays b JOIN users u ON u.chat=b.chat AND u.id=b.id "
+                      "WHERE b.chat=?", (m.chat.id,)).fetchall()
+    t = now()
+    rows.sort(key=lambda r: ((r[2], r[1]) < (t.month, t.day), r[2], r[1]))
+    lines = [f"{d:02}.{mo:02} {html.escape(n)}" + (" 🎉 сегодня!" if (d, mo) == (t.day, t.month) else "")
+             for n, d, mo in rows[:10]]
+    await m.reply("🎂 <b>Ближайшие дни рождения</b>\n" + "\n".join(lines) if rows else "Добавь свой: /dr 15.03")
+
+
+@router.message(Command("poll"))
+async def cmd_poll(m: Message, command: CommandObject):
+    parts = [p.strip()[:100] for p in (command.args or "").split("|") if p.strip()]
+    if not 3 <= len(parts) <= 11:
+        await m.reply("Так: /poll Куда идём? | кино | парк")
+        return
+    await m.answer_poll(parts[0], parts[1:], is_anonymous=False)
+
+
+# первый вариант всегда правильный, при отправке они перемешиваются
+QUESTIONS = [
+    ("Сколько будет 7 × 8?", "56", "54", "64"),
+    ("Столица Австралии?", "Канберра", "Сидней", "Мельбурн"),
+    ("Самая большая планета Солнечной системы?", "Юпитер", "Сатурн", "Нептун"),
+    ("Кто написал «Ревизора»?", "Гоголь", "Пушкин", "Чехов"),
+    ("Химический знак золота?", "Au", "Ag", "Zn"),
+    ("Год Куликовской битвы?", "1380", "1480", "1242"),
+    ("Сколько градусов в сумме углов треугольника?", "180", "360", "90"),
+    ("Самый большой океан?", "Тихий", "Атлантический", "Индийский"),
+    ("Что растения выделяют при фотосинтезе?", "Кислород", "Азот", "Водород"),
+    ("Past Simple от go?", "went", "goed", "gone"),
+    ("Чему равен корень из 144?", "12", "14", "11"),
+    ("Кто сформулировал закон всемирного тяготения?", "Ньютон", "Эйнштейн", "Галилей"),
+    ("Самое глубокое озеро в мире?", "Байкал", "Танганьика", "Ладожское"),
+    ("Сколько байт в килобайте (двоичном)?", "1024", "1000", "512"),
+    ("Год первого полёта человека в космос?", "1961", "1957", "1969"),
+]
+quiz_last: dict[int, float] = {}
+
+
+@router.message(Command("quiz"))
+async def cmd_quiz(m: Message):
+    if time.time() - quiz_last.get(m.chat.id, 0) < 60:
+        await m.reply("⏳ Следующий вопрос через минуту")
+        return
+    quiz_last[m.chat.id] = time.time()
+    question, *options = random.choice(QUESTIONS)
+    right = options[0]
+    random.shuffle(options)
+    sent = await m.answer_poll(question, options, type="quiz", correct_option_id=options.index(right),
+                               is_anonymous=False, open_period=60)
+    db.execute("INSERT INTO quizzes VALUES(?,?,?)", (sent.poll.id, m.chat.id, options.index(right)))
+    db.commit()
+
+
+@router.poll_answer()
+async def on_quiz_answer(ev: PollAnswer):
+    row = db.execute("SELECT chat,correct FROM quizzes WHERE poll=?", (ev.poll_id,)).fetchone()
+    if row and ev.user and ev.option_ids == [row[1]]:
+        touch(row[0], ev.user)
+        change(row[0], ev.user.id, rep=1, aura=100)
+
+
+@router.message(Command("random"))
+async def cmd_random(m: Message):
+    names = [r[0] for r in db.execute("SELECT name FROM users WHERE chat=?", (m.chat.id,))]
+    await m.reply(f"🎯 Выбор пал на: <b>{html.escape(random.choice(names))}</b>")
+
+
+@router.message(Command("coin"))
+async def cmd_coin(m: Message):
+    await m.reply(random.choice(["🪙 Орёл", "🪙 Решка"]))
+
+
+@router.message(Command("dice"))
+async def cmd_dice(m: Message):
+    await m.answer_dice()
+
+
+@router.message(Command("holidays"))
+async def cmd_holidays(m: Message):
+    today = now().date()
+    if (today.month, today.day) >= (12, 29) or (today.month, today.day) <= (1, 8):
+        await m.reply("🎉 Уже каникулы!")
+        return
+    summer = date(today.year + (today.month > 5 and today.month >= 9), 6, 1)
+    if 6 <= today.month <= 8:
+        await m.reply("😎 Лето, отдыхаем!")
+        return
+    new_year = date(today.year, 12, 29)
+    await m.reply(f"⏳ До зимних каникул (примерно): {(new_year - today).days} дн.\n"
+                  f"☀️ До лета: {(summer - today).days} дн.")
+
+
+@router.message(F.new_chat_members)
+async def welcome(m: Message):
+    names = ", ".join(html.escape(u.full_name) for u in m.new_chat_members if not u.is_bot)
+    if names:
+        await m.answer(f"👋 Привет, {names}! Что я умею: /help")
+
+@router.message(F.text.regexp(r"^\s*(\++|-+|\+\s*(реп|rep)|-\s*(реп|rep))\s*$"))
+async def plus_minus(m: Message):
+    target = m.reply_to_message.from_user if m.reply_to_message else None
+    if not target or target.is_bot:
+        await m.reply("Ставь + или - ответом на сообщение человека")
+        return
+    if target.id == m.from_user.id:
+        await m.reply("Самому себе нельзя, хитрец 🦊")
+        return
+    key = (m.chat.id, m.from_user.id, target.id)
+    if time.time() - plus_cache.get(key, 0) < PLUS_COOLDOWN:
+        await m.reply("⏳ Не так быстро")
+        return
+    plus_cache[key] = time.time()
+    delta = PLUS_REP if m.text.strip().startswith("+") else -PLUS_REP
+    touch(m.chat.id, target)
+    change(m.chat.id, target.id, rep=delta, aura=delta * 50)
+    _, rep, aura = get(m.chat.id, target.id)
+    await m.reply(f"{html.escape(target.full_name)}: <b>{delta:+} реп</b> (всего {rep}, аура {aura})")
+
+
+plus_cache: dict[tuple, float] = {}
+
+
+# ================= РАЗГОВОР =================
+@router.message(F.text.regexp(r"(?i)^\s*бот\b"))
+async def talk(m: Message):
+    """Понимает обычные фразы, начинающиеся со слова "бот"."""
+    q = re.sub(r"(?i)^\s*бот\b[\s,!:]*", "", m.text).strip()
+    low = q.lower().replace("ё", "е").rstrip("?!. ")
+    if found := re.match(r"(?:посчитай|реши|сколько будет)\s+(.+)", low):
+        answer = calc(found[1])
+    elif found := re.match(r"напомни\s+(.+)", q, re.I | re.S):
+        r = REMIND_RE.fullmatch(found[1].strip())
+        answer = add_reminder(m, int(r[1]), r[2].lower(), r[3]) if r else "Так: бот напомни через 10 мин про сменку"
+    elif (found := re.match(r"выбери\s+(.+)", q, re.I)) and re.search(r"\s+или\s+", found[1]):
+        answer = "Выбираю: " + html.escape(random.choice(re.split(r"\s+или\s+", found[1].rstrip("?!. "))))
+    elif "завтра" in low:
+        answer = lessons(1)
+    elif "какой урок" in low or "сейчас урок" in low:
+        answer = current_lesson()
+    elif "уроки" in low or "расписание" in low:
+        answer = lessons(0)
+    elif "который час" in low or "сколько времени" in low:
+        answer = f"🕒 {now():%H:%M}"
+    elif low.startswith("привет"):
+        answer = random.choice(["Здарова 👋", "Привет!", "На связи 🤖"])
+    elif "спасибо" in low:
+        answer = "Всегда пожалуйста 🤝"
+    elif q.endswith("?"):
+        answer = random.choice(["Да", "Нет", "Скорее да", "Вряд ли", "Спроси позже 🔮"])
+    else:
+        answer = "Не понял. Список команд: /help"
+    await m.reply(answer)
+
+# ================= РЕАКЦИИ =================
+@router.message_reaction()
+async def on_reaction(ev: MessageReactionUpdated):
+    if not ev.user or ev.user.is_bot:
+        return
+    chat, msg, voter = ev.chat.id, ev.message_id, ev.user.id
+    row = db.execute("SELECT author FROM messages WHERE chat=? AND msg=?", (chat, msg)).fetchone()
+    if not row or row[0] == voter:
+      return
+    emojis = {getattr(r, "emoji", "") for r in ev.new_reaction}
+    value = LIKE_REP if emojis & GOOD_REACTIONS else -LIKE_REP if emojis & BAD_REACTIONS else 0
+    old = db.execute("SELECT value FROM likes WHERE chat=? AND msg=? AND voter=?", (chat, msg, voter)).fetchone()
+    delta = value - (old[0] if old else 0)
+    if delta:
+        db.execute("INSERT OR REPLACE INTO likes VALUES(?,?,?,?)", (chat, msg, voter, value))
+        change(chat, row[0], rep=delta, aura=delta * 50)
+
+
+async def main():
+    logging.basicConfig(level=logging.INFO)
+    from aiogram.client.default import DefaultBotProperties
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+    dp = Dispatcher()
+    dp.include_router(router)
+    reminders = asyncio.create_task(reminder_loop(bot))
+    # без allowed_updates Telegram не присылает реакции
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+        
